@@ -10,6 +10,325 @@ Vertex fitting code
 #include <memory>
 #include <optional>
 #include "VertexFit.h"
+#include <Math/SMatrix.h>
+#include <Math/SVector.h>
+//
+// Fixed-size linear algebra for the vertex fit loop.
+//
+// The fit works on 3x3, 3x5 and 5x5 matrices. Doing it with TMatrixD/TVectorD
+// spends most of the time creating and destroying temporaries, so the fit loop
+// uses ROOT::Math::SMatrix/SVector storage instead. The products are written
+// out below with the same summation order as the TMatrixT/TMatrixTSym/TVectorT
+// routines they replace (AMultB, Similarity, Rank1Update, Add, Dot). Results
+// still differ from the TMatrix code in the last bits (libMatrix is compiled
+// with FMA contraction and vectorisation), and the fit amplifies such
+// differences in ill-conditioned cases, so agreement is at the level of
+// rounding, not bit-identical. Symmetric matrices are kept in full storage, as
+// TMatrixDSym does.
+//
+namespace {
+	using ROOT::Math::SMatrix;
+	using ROOT::Math::SVector;
+	typedef SMatrix<double, 2, 2> M22;
+	typedef SMatrix<double, 2, 3> M23;
+	typedef SMatrix<double, 3, 2> M32;
+	typedef SMatrix<double, 3, 3> M33;
+	typedef SMatrix<double, 3, 5> M35;
+	typedef SMatrix<double, 5, 3> M53;
+	typedef SMatrix<double, 5, 5> M55;
+	typedef SVector<double, 2> V2;
+	typedef SVector<double, 3> V3;
+	typedef SVector<double, 5> V5;
+	//
+	// a*b (TMatrixT AMultB)
+	template <unsigned int N, unsigned int K, unsigned int M>
+	SMatrix<double, N, M> mult(const SMatrix<double, N, K>& a, const SMatrix<double, K, M>& b)
+	{
+		SMatrix<double, N, M> c;
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = 0; j < M; j++) {
+				double cij = 0;
+				for (unsigned int k = 0; k < K; k++) cij += a(i, k) * b(k, j);
+				c(i, j) = cij;
+			}
+		return c;
+	}
+	//
+	// b*s*b' for symmetric s (TMatrixTSym::Similarity(b)): upper triangle
+	// computed, lower triangle copied
+	template <unsigned int N, unsigned int M>
+	SMatrix<double, N, N> similarity(const SMatrix<double, N, M>& b, const SMatrix<double, M, M>& s)
+	{
+		const SMatrix<double, N, M> bs = mult(b, s);
+		SMatrix<double, N, N> c;
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = i; j < N; j++) {
+				double cij = 0;
+				for (unsigned int k = 0; k < M; k++) cij += bs(i, k) * b(j, k);
+				c(i, j) = cij;
+			}
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = 0; j < i; j++) c(i, j) = c(j, i);
+		return c;
+	}
+	//
+	// v'*s*v (TMatrixTSym::Similarity(v))
+	template <unsigned int N>
+	double similarity(const SVector<double, N>& v, const SMatrix<double, N, N>& s)
+	{
+		double sum1 = 0;
+		for (unsigned int i = 0; i < N; i++) {
+			double sum2 = 0;
+			for (unsigned int j = 0; j < N; j++) sum2 += s(i, j) * v(j);
+			sum1 += sum2 * v(i);
+		}
+		return sum1;
+	}
+	//
+	// s += alpha*v*v' (TMatrixTSym::Rank1Update)
+	template <unsigned int N>
+	void rank1Update(SMatrix<double, N, N>& s, const SVector<double, N>& v, double alpha)
+	{
+		for (unsigned int i = 0; i < N; i++) {
+			const double tmp = alpha * v(i);
+			for (unsigned int j = i; j < N; j++) {
+				if (j > i) s(j, i) += tmp * v(j);
+				s(i, j) += tmp * v(j);
+			}
+		}
+	}
+	//
+	// m*v (TVectorT Add(target, 1, m, v) on a zero target)
+	template <unsigned int N, unsigned int K>
+	SVector<double, N> mulVec(const SMatrix<double, N, K>& m, const SVector<double, K>& v)
+	{
+		SVector<double, N> t;
+		for (unsigned int i = 0; i < N; i++) {
+			double sum = 0;
+			for (unsigned int k = 0; k < K; k++) sum += v(k) * m(i, k);
+			t(i) = 0.0;
+			t(i) += sum;
+		}
+		return t;
+	}
+	//
+	// a.b (TVectorT Dot)
+	template <unsigned int N>
+	double dot(const SVector<double, N>& a, const SVector<double, N>& b)
+	{
+		double sum = 0.0;
+		for (unsigned int i = 0; i < N; i++) sum += a(i) * b(i);
+		return sum;
+	}
+	//
+	// Normalization matrix of TrkUtil::RegInv
+	template <unsigned int N>
+	SMatrix<double, N, N> regInvNorm(const SMatrix<double, N, N>& m)
+	{
+		SMatrix<double, N, N> d;
+		for (unsigned int i = 0; i < N; i++) {
+			if (m(i, i) != 0.0) d(i, i) = 1. / TMath::Sqrt(TMath::Abs(m(i, i)));
+			else d(i, i) = 1.0;
+		}
+		return d;
+	}
+	//
+	// TrkUtil::RegInv for N = 2
+	M22 regInv(const M22& m)
+	{
+		const M22 d = regInvNorm(m);
+		const M22 r = similarity(d, m);
+		M22 rinv;
+		Double_t det = r(0, 0) * r(1, 1) - r(0, 1) * r(1, 0);
+		if (det == 0) {
+			std::cout << "TrkUtil::RegInv: null determinant for N = 2" << std::endl;
+		} else {
+			rinv(0, 0) = r(1, 1);
+			rinv(0, 1) = -r(0, 1);
+			rinv(1, 0) = rinv(0, 1);
+			rinv(1, 1) = r(0, 0);
+			rinv *= 1. / det;
+		}
+		return similarity(d, rinv);
+	}
+	//
+	// TrkUtil::RegInv for N = 3
+	M33 regInv(const M33& m)
+	{
+		const M33 d = regInvNorm(m);
+		const M33 r = similarity(d, m);
+		M33 rinv;
+		M22 q2 = r.Sub<M22>(0, 0);
+		V2 p;
+		for (unsigned int i = 0; i < 2; i++) p(i) = r(2, i);
+		Double_t q = r(2, 2);
+		M22 a;
+		if (TMath::Abs(q) > 1.0e-15) {
+			M22 ainv;
+			rank1Update(ainv, p, -1.0 / q);
+			ainv += q2;
+			a = regInv(ainv);
+			V2 b = (-1.0 / q) * mulVec(a, p);
+			for (unsigned int i = 0; i < 2; i++) {
+				rinv(2, i) = b(i);
+				rinv(i, 2) = b(i);
+			}
+			Double_t pdotb = 0.;
+			for (unsigned int i = 0; i < 2; i++) pdotb += p(i) * b(i);
+			rinv(2, 2) = (1.0 - pdotb) / q;
+		} else {
+			M22 qinv = regInv(q2);
+			Double_t aa = similarity(p, qinv);
+			rinv(2, 2) = -1.0 / aa;
+			V2 b = (1.0 / aa) * mulVec(qinv, p);
+			for (unsigned int i = 0; i < 2; i++) {
+				rinv(2, i) = b(i);
+				rinv(i, 2) = b(i);
+			}
+			rank1Update(a, p, -1 / aa);
+			a += q2;
+			a = similarity(qinv, a);
+		}
+		rinv.Place_at(a, 0, 0);
+		return similarity(d, rinv);
+	}
+	//
+	// Conversions from/to TMatrixD/TVectorD
+	template <unsigned int N>
+	SVector<double, N> toS(const TVectorD& v)
+	{
+		SVector<double, N> s;
+		for (unsigned int i = 0; i < N; i++) s(i) = v(i);
+		return s;
+	}
+	template <unsigned int N, unsigned int M, class T>
+	SMatrix<double, N, M> toS(const T& m)
+	{
+		SMatrix<double, N, M> s;
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = 0; j < M; j++) s(i, j) = m(i, j);
+		return s;
+	}
+	template <unsigned int N>
+	TVectorD toT(const SVector<double, N>& s)
+	{
+		TVectorD v(N);
+		for (unsigned int i = 0; i < N; i++) v(i) = s(i);
+		return v;
+	}
+	template <unsigned int N, unsigned int M>
+	TMatrixD toTMatrix(const SMatrix<double, N, M>& s)
+	{
+		TMatrixD m(N, M);
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = 0; j < M; j++) m(i, j) = s(i, j);
+		return m;
+	}
+	template <unsigned int N>
+	TMatrixDSym toTSym(const SMatrix<double, N, N>& s)
+	{
+		TMatrixDSym m(N);	// note: TMatrixDSym(a, b) would mean row bounds a..b
+		for (unsigned int i = 0; i < N; i++)
+			for (unsigned int j = 0; j < N; j++) m(i, j) = s(i, j);
+		return m;
+	}
+	//
+	// Charged track position and derivatives at phase s
+	// (TrkUtil::Xtrack, derXdPar, derXds)
+	V3 xTrackS(const V5& par, Double_t s)
+	{
+		Double_t D = par(0);
+		Double_t p0 = par(1);
+		Double_t C = par(2);
+		Double_t z0 = par(3);
+		Double_t ct = par(4);
+		V3 x;
+		x(0) = -D * TMath::Sin(p0) + (TMath::Sin(s + p0) - TMath::Sin(p0)) / (2 * C);
+		x(1) =  D * TMath::Cos(p0) - (TMath::Cos(s + p0) - TMath::Cos(p0)) / (2 * C);
+		x(2) = z0 + ct * s / (2 * C);
+		return x;
+	}
+	M35 derXdParS(const V5& par, Double_t s)
+	{
+		M35 dxdp;
+		Double_t D = par(0);
+		Double_t p0 = par(1);
+		Double_t C = par(2);
+		Double_t ct = par(4);
+		dxdp(0, 0) = -TMath::Sin(p0);
+		dxdp(1, 0) =  TMath::Cos(p0);
+		dxdp(2, 0) = 0.;
+		dxdp(0, 1) = -D * TMath::Cos(p0) + (TMath::Cos(s + p0) - TMath::Cos(p0)) / (2 * C);
+		dxdp(1, 1) = -D * TMath::Sin(p0) + (TMath::Sin(s + p0) - TMath::Sin(p0)) / (2 * C);
+		dxdp(2, 1) = 0;
+		dxdp(0, 2) = -(TMath::Sin(s + p0) - TMath::Sin(p0)) / (2 * C * C);
+		dxdp(1, 2) =  (TMath::Cos(s + p0) - TMath::Cos(p0)) / (2 * C * C);
+		dxdp(2, 2) = -ct * s / (2 * C * C);
+		dxdp(0, 3) = 0;
+		dxdp(1, 3) = 0;
+		dxdp(2, 3) = 1.;
+		dxdp(0, 4) = 0;
+		dxdp(1, 4) = 0;
+		dxdp(2, 4) = s / (2 * C);
+		return dxdp;
+	}
+	V3 derXdsS(const V5& par, Double_t s)
+	{
+		Double_t p0 = par(1);
+		Double_t C = par(2);
+		Double_t ct = par(4);
+		V3 dxds;
+		dxds(0) = TMath::Cos(s + p0) / (2 * C);
+		dxds(1) = TMath::Sin(s + p0) / (2 * C);
+		dxds(2) = ct / (2 * C);
+		return dxds;
+	}
+	//
+	// VertexFit::ProjectedWeight with fixed-size matrices (same operations
+	// in the same order): D = U (U'VU)^-1 U' and g = (1 - D V) a / (a'a),
+	// with U a 3x2 orthonormal basis perpendicular to a
+	void projectedWeight(const M33& V, const V3& a, M33& D, V3& g)
+	{
+		const Double_t a2 = dot(a, a);
+		V3 n = a;
+		n *= 1.0 / TMath::Sqrt(a2);			// unit vector along a
+		//
+		// Orthonormal basis (u1, u2) perpendicular to n
+		unsigned int k = 0;				// axis least aligned with n
+		for (unsigned int i = 1; i < 3; i++) if (TMath::Abs(n(i)) < TMath::Abs(n(k))) k = i;
+		V3 u1;
+		u1(k) = 1.0;
+		u1 -= dot(u1, n) * n;
+		u1 *= 1.0 / TMath::Sqrt(dot(u1, u1));
+		V3 u2;						// u2 = n x u1
+		u2(0) = n(1) * u1(2) - n(2) * u1(1);
+		u2(1) = n(2) * u1(0) - n(0) * u1(2);
+		u2(2) = n(0) * u1(1) - n(1) * u1(0);
+		M23 Ut;
+		for (unsigned int i = 0; i < 3; i++) {
+			Ut(0, i) = u1(i);
+			Ut(1, i) = u2(i);
+		}
+		const M32 U = ROOT::Math::Transpose(Ut);
+		//
+		const M22 V2 = similarity(Ut, V);		// U'VU (2x2)
+		const M22 V2inv = regInv(V2);
+		D = similarity(U, V2inv);			// U (U'VU)^-1 U' (3x3)
+		//
+		g = a - mulVec(D, mulVec(V, a));
+		g *= 1.0 / a2;					// (1 - D V) a / (a'a)
+	}
+	//
+	// Per-track quantities of one fit iteration (as in UpdateTrkArrays)
+	struct TrkWork {
+		V3 x0;		// track position at phase
+		V3 d;		// x-shift
+		V3 g;		// W a/(a'Wa), computed without W
+		M35 A;		// dx/dpar
+		M33 Winv;	// ACA'
+		M33 D;		// W - W a a' W/(a'Wa), computed without W
+	};
+}
 //
 // Constructors
 //
@@ -285,102 +604,66 @@ void VertexFit::VtxFitNoSteer()
 {
 	//
 	// Initialize
-	//
-	std::vector<TVectorD*> x0i;				// Tracks at ma
-	std::vector<TVectorD*> ni;				// Track derivative wrt phase
-	std::vector<TMatrixDSym*> Ci;				// Position error matrix at fixed phase
-	std::vector<TMatrixDSym*> Di;				// Ci^-1 projected perpendicular to ni
-	std::vector<TVectorD*> wi;				// Ci^-1 ni / (ni' Ci^-1 ni)
-	std::vector<Double_t> s_in;				// Starting phase
-	//
-	// 
+	std::vector<V3> x0i(fNtr);		// Tracks at ma
+	std::vector<M33> Di(fNtr);		// Ci^-1 projected perpendicular to ni
+	std::vector<V3> wi(fNtr);		// Ci^-1 ni / (ni' Ci^-1 ni)
+	std::vector<Double_t> s_in(fNtr);	// Starting phase
 	//
 	// Track loop
 	for (Int_t i = 0; i < fNtr; i++)
 	{
-		TVectorD par = *fPar[i];
-		TMatrixDSym Cov = *fCov[i];
+		V5 par = toS<5>(*fPar[i]);
+		M55 Cov = toS<5, 5>(*fCov[i]);
 		Double_t s = 0.;
+		//
 		// Case when starting radius is provided
 		if(fRstart > TMath::Abs(par(0))){
 			if(fCharged[i])s = 2.*TMath::ASin(par(2)*TMath::Sqrt((fRstart*fRstart-par(0)*par(0))/(1.+2.*par(2)*par(0))));
 			else s = TMath::Sqrt(fRstart*fRstart-par(0)*par(0));
 		}
-		//
-		x0i.push_back(new TVectorD(Fill_x(par, s, fCharged[i])));
-		TMatrixD A(3,5);
+		M35 A;
+		V3 ni;					// Track derivative wrt phase
 		if(fCharged[i]){
-			ni.push_back(new TVectorD(derXds(par, s)));
-			A = derXdPar(par, s);}
-		else{
-			ni.push_back(new TVectorD(derXds_N(par, s)));
-			A = derXdPar_N(par, s);}
-		//
-		Ci.push_back(new TMatrixDSym(Cov.Similarity(A)));
-		TMatrixDSym Dd(3);
-		TVectorD w(3);
-		ProjectedWeight(*Ci[i], *ni[i], Dd, w);
-		Di.push_back(new TMatrixDSym(Dd));
-		wi.push_back(new TVectorD(w));
-		s_in.push_back(s);
-		if(!fCharged[i]){
-			/*std::cout<<"i = "<<i<<", Neutral s = "<<s<<std::endl;
-			std::cout<<"Par = "; par.Print();
-			std::cout<<"Cov = "; Cov.Print();
-			std::cout<<"A: "; A.Print();
-			std::cout<<"Ci "; Ci[i]->Print();
-			std::cout<<"wi "; wi[i]->Print();
-			*/
+			x0i[i] = xTrackS(par, s);
+			ni = derXdsS(par, s);
+			A = derXdParS(par, s);
 		}
+		else{
+			TVectorD parT = toT(par);
+			x0i[i] = toS<3>(Fill_x(parT, s, kFALSE));
+			ni = toS<3>(derXds_N(parT, s));
+			A = toS<3, 5>(derXdPar_N(parT, s));
+		}
+		const M33 Ci = similarity(A, Cov);	// Position error matrix at fixed phase
+		projectedWeight(Ci, ni, Di[i], wi[i]);
+		s_in[i] = s;
 	}
-	//std::cout << "Vtx init completed. fNtr = "<<fNtr << std::endl;
 	//
 	// Get fit vertex
-	//
-	TMatrixDSym D(3); D.Zero();
-	TVectorD Dx(3); Dx.Zero();
+	M33 D;
+	V3 Dx;
 	for (Int_t i = 0; i < fNtr; i++)
 	{
-		D += *Di[i];
-		Dx += (*Di[i]) * (*x0i[i]);
+		D += Di[i];
+		Dx += mulVec(Di[i], x0i[i]);
 	}
 	if(fVtxCst){
-		D  += fCovCstInv;
-		Dx += fCovCstInv*fxCst;
+		M33 CstInv = toS<3, 3>(fCovCstInv);
+		D  += CstInv;
+		Dx += mulVec(CstInv, toS<3>(fxCst));
 	}
-	fXv = RegInv(D) * Dx;
-	//std::cout << "Fast vertex (x, y, z) = "<<fXv(0)<<", "<<fXv(1)<<", "<<fXv(2) << std::endl;
+	V3 xv = mulVec(regInv(D), Dx);
+	for (Int_t k = 0; k < 3; k++) fXv(k) = xv(k);
 	//
 	// Get fit phases
-	//
 	for (Int_t i = 0; i < fNtr; i++){
-		Double_t si = Dot(*wi[i], fXv - (*x0i[i]));
+		Double_t si = dot(wi[i], V3(xv - x0i[i]));
 		ffi.push_back(si+s_in[i]);
-		//TVectorD xvi = Fill_x(*fPar[i],si, fCharged[i]);
-		//std::cout << "Fast vertex "<<i<<": xvi = "<<xvi(0)<<", "<<xvi(1)<<", "<<xvi(2) 
-		//	<<", si = "<<si<< std::endl;
 	}
-	//
-	// Cleanup
-	for (Int_t i = 0; i < fNtr; i++)
-	{
-		x0i[i]->Clear();	delete x0i[i];
-		ni[i]->Clear();		delete ni[i];
-		Ci[i]->Clear();		delete Ci[i];
-		Di[i]->Clear();		delete Di[i];
-		wi[i]->Clear();		delete wi[i];
-	}
-	x0i.clear();;
-	ni.clear();
-	Ci.clear(); 
-	Di.clear();
-	wi.clear();
-	s_in.clear();
 }
 //
 void  VertexFit::VertexFitter()
 {
-	//std::cout << "VertexFitter: just in" << std::endl;
 	if (fNtr < 2 && !fVtxCst){
 		std::cout << "VertexFit::VertexFitter - Method called with less than 2 tracks - Aborting " << std::endl;
 		std::exit(1);
@@ -388,13 +671,33 @@ void  VertexFit::VertexFitter()
 	//
 	// Vertex fit
 	//
+	// The iterations use fixed-size matrices; the TMatrix work arrays used by
+	// the covariance methods (GetNewCov, DaiDa0k, ...) are filled once at the
+	// end from the last iteration, as UpdateTrkArrays would have left them.
+	//
 	// Initial variable definitions
-	TVectorD x(3);
-	TMatrixDSym covX(3);
+	V3 x;
+	M33 covX;
 	Double_t Chi2 = 0;
 	//
 	VtxFitNoSteer();	// Fast vertex finder on first pass (set ffi and fXv)
-	TVectorD x0 = fXv;
+	V3 x0 = toS<3>(fXv);
+	//
+	// Fixed-size copies of the inputs
+	std::vector<V5> par0(fNtr), parNew(fNtr);
+	std::vector<M55> cov(fNtr);
+	for (Int_t i = 0; i < fNtr; i++){
+		par0[i] = toS<5>(*fPar[i]);
+		parNew[i] = toS<5>(*fParNew[i]);
+		cov[i] = toS<5, 5>(*fCov[i]);
+	}
+	M33 CstInv;
+	V3 xCst;
+	if (fVtxCst) {
+		CstInv = toS<3, 3>(fCovCstInv);
+		xCst = toS<3>(fxCst);
+	}
+	std::vector<TrkWork> wrk(fNtr);
 	//
 	// Iteration properties
 	//
@@ -406,90 +709,106 @@ void  VertexFit::VertexFitter()
 	// Iteration loop
 	while (epsi > eps && Ntry < TryMax)		// Iterate until found vertex is stable
 	{
+		//
 		// Initialize arrays
-		x.Zero();
-		TVectorD cterm(3); TMatrixDSym H(3); TMatrixDSym DW1D(3);
-		covX.Zero();		// Reset vertex covariance
-		cterm.Zero();		// Reset constant term
-		H.Zero();		// Reset H matrix
-		DW1D.Zero();
-		//
-		// Reset work arrays
-		//
-		ResetWrkArrays();
+		V3 cterm; M33 H; M33 DW1D;
 		//
 		// Start loop on tracks
-		//
 		for (Int_t i = 0; i < fNtr; i++)
 		{
-			// Update track related arrays
 			//
-			UpdateTrkArrays(i);
-			const TMatrixDSym& Ds = *fDi[i];
-			TMatrixDSym DsW1Ds = *fWinvi[i];
-			DsW1Ds.Similarity(Ds);	// Service matrix to calculate covX
+			// Update track related arrays (as in UpdateTrkArrays)
+			TrkWork& w = wrk[i];
+			Double_t fs = ffi[i];			// Get phase
+			const V5& par = parNew[i];
+			V3 a;
+			if(fCharged[i]){
+				w.A = derXdParS(par, fs);		// A = dx/da = derivatives wrt track parameters
+				w.x0 = xTrackS(par, fs);		// Start helix position
+				a = derXdsS(par, fs);			// a = dx/ds = derivatives wrt phase
+			}
+			else{
+				TVectorD parT = toT(par);
+				w.A = toS<3, 5>(derXdPar_N(parT, fs));
+				w.x0 = toS<3>(Fill_x(parT, fs, kFALSE));
+				a = toS<3>(derXds_N(parT, fs));
+			}
+			w.Winv = similarity(w.A, cov[i]);		// W^-1 = A*C*A'
+			w.d = mulVec(w.A, V5(par - par0[i]));		// x-shift
+			projectedWeight(w.Winv, a, w.D, w.g);		// D matrix and phase gradient
+			//
+			M33 DsW1Ds = similarity(w.D, w.Winv);	// Service matrix to calculate covX
 			//
 			// Update global arrays
 			DW1D += DsW1Ds;
 			// Update hessian
-			H += Ds;
+			H += w.D;
 			// update constant term
-			TVectorD xs = *fx0i[i] - *fdi[i];
-			//TVectorD xx0 = *fx0i[i];
-			
-			//std::cout << "Iter. " << Ntry << ", trk " << i << ", xs= "
-			//	<< xs(0) << ", " << xs(1) << ", " << xs(2)<<
-			//	", ph0= "<<par(1)<< std::endl;
-			
-			cterm += Ds * xs;
+			V3 xs = w.x0 - w.d;
+			cterm += mulVec(w.D, xs);
 		}				// End loop on tracks
+		//
 		// Some additions in case of external constraints
 		if (fVtxCst) {
-			H += fCovCstInv;
-			cterm += fCovCstInv * fxCst;
-			DW1D += fCovCstInv;
+			H += CstInv;
+			cterm += mulVec(CstInv, xCst);
+			DW1D += CstInv;
 		}
 		//
 		// update vertex position
-		TMatrixDSym H1 = RegInv(H);
-		x = H1 * cterm;
+		M33 H1 = regInv(H);
+		x = mulVec(H1, cterm);
 		//
 		// Update vertex covariance
-		covX = DW1D.Similarity(H1);
+		covX = similarity(H1, DW1D);
 		//
 		// Update phases and chi^2
 		Chi2 = 0.0;
 		for (Int_t i = 0; i < fNtr; i++)
 		{
-			TVectorD lambda = (*fDi[i]) * (*fx0i[i] - x - *fdi[i]);
-			fChi2List(i) = fWinvi[i]->Similarity(lambda);
-			if(fChi2List(i) < 0.0){
-				//std::cout<<"# "<<i<<", Chi2= "<<fChi2List(i)<<", Wm1:"<<std::endl; Wm1.Print();
-				//std::cout<<"Lambda= "<<std::endl; lambda.Print();
-			}
+			const TrkWork& w = wrk[i];
+			V3 lambda = mulVec(w.D, V3(w.x0 - x - w.d));
+			fChi2List(i) = similarity(lambda, w.Winv);
 			Chi2 += fChi2List(i);
-			ffi[i] += Dot(*fgi[i], x - *fx0i[i] + *fdi[i]);
-			TVectorD newPar = *fPar[i] - ((*fCov[i]) * (*fAti[i])) * lambda;
-                        if ( fParNew[i] ) delete fParNew[i];
-			fParNew[i] = new TVectorD(newPar);
+			ffi[i] += dot(w.g, V3(x - w.x0 + w.d));
+			M53 At = ROOT::Math::Transpose(w.A);
+			parNew[i] = par0[i] - mulVec(mult(cov[i], At), lambda);
 		}
-		// Add external constraint to Chi2
-		if (fVtxCst) Chi2 += fCovCstInv.Similarity(x - fxCst);
 		//
-		TVectorD dx = x - x0;
+		// Add external constraint to Chi2
+		if (fVtxCst) Chi2 += similarity(V3(x - xCst), CstInv);
+		//
+		V3 dx = x - x0;
 		x0 = x;
 		// update vertex stability
-		TMatrixDSym Hess = RegInv(covX);
-		epsi = Hess.Similarity(dx);
+		M33 Hess = regInv(covX);
+		epsi = similarity(dx, Hess);
 		Ntry++;
-		//
-		// Store result
-		//
-		fXv = x;			// Vertex position
-		fcovXv = covX;		// Vertex covariance
-		fChi2 = Chi2;		// Vertex fit Chi2
-		//std::cout << "Found vertex " << fXv(0) << ", " << fXv(1) << ", " << fXv(2) << std::endl;
 	}		// end of iteration loop
+	//
+	// Store results
+	for (Int_t k = 0; k < 3; k++) fXv(k) = x(k);		// Vertex position
+	fcovXv = toTSym(covX);			// Vertex covariance
+	fChi2 = Chi2;				// Vertex fit Chi2
+	for (Int_t i = 0; i < fNtr; i++)
+	{
+		if ( fParNew[i] ) delete fParNew[i];
+		fParNew[i] = new TVectorD(toT(parNew[i]));	// Updated track parameters
+	}
+	//
+	// Keep the track work arrays of the last iteration, used by the
+	// covariance methods (GetNewCov, DaiDa0k, ...)
+	ResetWrkArrays();
+	for (Int_t i = 0; i < fNtr; i++)
+	{
+		const TrkWork& w = wrk[i];
+		fAti.push_back(new TMatrixD(TMatrixD::kTransposed, toTMatrix(w.A)));
+		fWinvi.push_back(new TMatrixDSym(toTSym(w.Winv)));
+		fx0i.push_back(new TVectorD(toT(w.x0)));
+		fdi.push_back(new TVectorD(toT(w.d)));
+		fDi.push_back(new TMatrixDSym(toTSym(w.D)));
+		fgi.push_back(new TVectorD(toT(w.g)));
+	}
 	//
 	// Note: the updated track covariances are not stored here. fCovNew is
 	// never read, and GetNewCov(i) recomputes them on request, so computing
@@ -497,10 +816,6 @@ void  VertexFit::VertexFitter()
 	// iterative track rejection that only needs the chi2 list.
 	//
 	fVtxDone = kTRUE;		// Set fit completion flag
-	//fRstart = TMath::Sqrt(fXv(0)*fXv(0) + fXv(1)*fXv(1));	// Store fit 
-	//std::cout << "Found vertex " << fXv(0) << ", " << fXv(1) << ", " << fXv(2) 
-	//	<< ", after "<<Ntry<<" iterations"<<std::endl;
-	//
 }
 //
 // Return fit vertex
